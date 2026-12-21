@@ -208,9 +208,12 @@ def test_minimal_error_dict_shapes_do_not_crash_any_path():
 
 # --- SNMP ----------------------------------------------------------------------
 
-def test_snmp_credits_the_hold_out_as_managed_traffic():
+def test_snmp_credits_the_hold_out_as_managed_traffic(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("app.services.decision_engine.clock.monotonic", lambda: now[0])
     e = engine(percents={QB: 70, SAB: 30})
     run(e, [BOTH_BUSY])                                  # sab's last limit: 270
+    now[0] += 60                                         # past the WAN averaging window
     snmp = {"download": 870.0, "upload": 0.0}            # qb 500 + sab 270 (unseen) + other devices 100
     poll = stats({QB: 500.0, SAB: 0.0}, errors=(SAB,))
     d = e.calculate_throttle(active_streams=[], download_stats=poll, snmp_data=snmp)

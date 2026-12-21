@@ -1,7 +1,10 @@
 """
 Decision engine for calculating bandwidth throttling decisions.
 """
-from typing import Dict, Any, List, Optional, Tuple, Set
+import time as clock
+from collections import deque
+from statistics import mean, median
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from datetime import datetime, timedelta, time, timezone
 from loguru import logger
 from app.config import SpeedarrConfig, TimeBasedScheduleConfig
@@ -56,6 +59,10 @@ class DecisionEngine:
     # A client capped at the safety net is promoted once it reaches this fraction of its
     # cap, so promotion never depends on the client's limiter overshooting (issue #85).
     PROMOTION_CAP_FRACTION = 0.8
+    # Averaging window (s) behind a WAN reading whose source does not state its own, and
+    # how long the clients' own speeds are remembered to compare against it.
+    WAN_WINDOW_SECONDS = 30.0
+    CLIENT_HISTORY_SECONDS = 90.0
 
     def __init__(self, config: SpeedarrConfig):
         self.config = config
@@ -72,6 +79,11 @@ class DecisionEngine:
         # Clients currently held out of the pool because their stats call failed (audit
         # T3-1); one set for both directions, used only for the transition log lines.
         self._held: Set[str] = set()
+        # (monotonic time, Mbps) of all clients together, per direction. WAN readings are
+        # averages, so they must be compared with what the clients did over the same time.
+        self._client_history: Dict[str, Deque[Tuple[float, float]]] = {
+            "download": deque(), "upload": deque()
+        }
 
     def _floor(self, limit: float, configured_min: float) -> float:
         """Clamp a throttle allocation so it is never 0 (which clients read as 'unlimited')."""
@@ -384,11 +396,16 @@ class DecisionEngine:
             "download", errored, all_clients, available_download, dl_percents
         )
         held_total = sum(download_held.values())
+        self._remember_client_speeds("download", download_stats, held_total)
+        self._remember_client_speeds("upload", download_stats, sum(
+            self._last_emitted["upload"].get(c, upload_total_limit)
+            for c in errored if download_stats[c].get("supports_upload", False)
+        ))
 
         # Apply SNMP constraints if available
         if snmp_data:
             available_download = self._apply_snmp_download_constraint(
-                available_download, snmp_data, download_stats, held_total
+                available_download, snmp_data, held_total
             )
 
         # Take the hold-outs off the pool; ensure non-negative download
@@ -446,6 +463,13 @@ class DecisionEngine:
         upload_before_reservation = upload_total_limit - total_stream_bandwidth
         available_upload = max(0, upload_before_reservation - reserved_bandwidth_mbps)
 
+        # Leave room for what other devices are uploading, so a phone backup does not
+        # squeeze a remote stream while the torrents keep their full share.
+        other_upload = self._other_upload(
+            snmp_data, total_stream_bandwidth + reserved_bandwidth_mbps
+        )
+        available_upload = max(0, available_upload - other_upload)
+
         # Calculate upload bandwidth (Plex-aware, qBittorrent only)
         upload_allocations = self._calculate_upload_limits(
             download_stats,
@@ -468,6 +492,8 @@ class DecisionEngine:
             reason = "No active streams"
             if reserved_bandwidth_mbps > 0:
                 reason += f", Holding: {reserved_bandwidth_mbps:.1f} Mbps"
+        if other_upload >= 0.1:
+            reason += f", Other devices: {other_upload:.1f} Mbps up"
 
         # Apply decisions to all clients, flooring throttles so a limit of 0
         # (which clients treat as "unlimited") can never be emitted. See issue #43.
@@ -559,11 +585,56 @@ class DecisionEngine:
         upload_limits.update(upload_held)
         return upload_limits
 
+    def _remember_client_speeds(
+        self, direction: str, stats: Dict[str, Dict[str, Any]], held: float
+    ) -> None:
+        """Record what all clients move together; ``held`` stands in for silent ones."""
+        now = clock.monotonic()
+        total = sum(s.get(f"{direction}_speed", 0) or 0 for s in stats.values()) + held
+        history = self._client_history[direction]
+        history.append((now, total))
+        while history[0][0] < now - self.CLIENT_HISTORY_SECONDS:
+            history.popleft()
+
+    def _client_share_of_wan(self, direction: str, window: float) -> float:
+        """The clients' part (Mbps) of a WAN reading averaged over ``window`` seconds.
+
+        A WAN reading lags: after the clients slow down it still contains their old
+        speed. Comparing it with the current speed alone would count that remainder as
+        other devices and throttle for nothing. The highest of now, mean and median is
+        used, so an uncertain reading never throttles harder than needed.
+        """
+        history = self._client_history[direction]
+        since = history[-1][0] - window
+        speeds = [speed for t, speed in history if t >= since]
+        return max(speeds[-1], mean(speeds), median(speeds))
+
+    def _other_upload(self, snmp_data: Optional[Dict[str, Any]], stream_reserve: float) -> float:
+        """Upload (Mbps) of devices that are neither a client nor a reserved stream.
+
+        The streams' reservation is already off the pool, so it is credited here and not
+        subtracted twice. A source sets ``upload_window`` to None while its upload value
+        is not reliable yet.
+        """
+        if not snmp_data:
+            return 0.0
+        window = snmp_data.get("upload_window", self.WAN_WINDOW_SECONDS)
+        if window is None:
+            return 0.0
+        total = snmp_data.get("upload") or 0
+        clients = self._client_share_of_wan("upload", window)
+        other = max(0.0, total - clients - stream_reserve)
+        if other > 0:
+            logger.debug(
+                f"WAN upload: {total:.1f} Mbps total, clients {clients:.1f}, "
+                f"streams {stream_reserve:.1f}, other devices {other:.1f}"
+            )
+        return other
+
     def _apply_snmp_download_constraint(
         self,
         available_download: float,
         snmp_data: Dict[str, float],
-        download_stats: Dict[str, Dict[str, Any]],
         held_total: float = 0.0,
     ) -> float:
         """Apply SNMP constraints to download bandwidth only.
@@ -577,9 +648,7 @@ class DecisionEngine:
         again as the hold-out; held_total credits them as using their cap.
         """
         current_download = snmp_data.get("download", 0)
-        managed_download = sum(
-            stats.get("download_speed", 0) for stats in download_stats.values()
-        ) + held_total
+        managed_download = self._client_share_of_wan("download", self.WAN_WINDOW_SECONDS)
         other_usage = max(0, current_download - managed_download)
         constrained = max(0, available_download - other_usage)
         if constrained < available_download:
