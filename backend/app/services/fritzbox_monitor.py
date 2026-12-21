@@ -9,21 +9,26 @@ same ``{"download": Mbps, "upload": Mbps}`` shape the SNMP monitor produces,
 so the decision engine, metrics and dashboard treat both sources identically.
 """
 import time
+from statistics import median
 import xml.etree.ElementTree as ET
 from collections import deque
-from typing import Deque, Dict, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 from loguru import logger
 
 from app.config import SNMPConfig
-from app.services.snmp_monitor import RATE_WINDOW_SECONDS, compute_windowed_rate
+from app.services.snmp_monitor import MIN_RATE_SPAN_SECONDS, RATE_WINDOW_SECONDS
 
 # The IGD control endpoint the FRITZ!Box serves without authentication.
 CONTROL_PATH = "/igdupnp/control/WANCommonIFC1"
 SERVICE_TYPE = "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1"
 DEFAULT_PORT = 49000
 REQUEST_TIMEOUT_SECONDS = 3.0
+
+# The sent counter glitches far more than the received one (jumps of up to 140 MB in
+# both directions seen on a 6690), so upload needs a longer window to be trustworthy.
+UPLOAD_WINDOW_SECONDS = 90.0
 
 # Same ceiling the SNMP monitor uses to reject nonsense readings.
 MAX_REASONABLE_MBPS = 10000  # 10 Gbps
@@ -87,6 +92,22 @@ def is_counter_reset(previous: int, current: int) -> bool:
     return current < previous // 2
 
 
+def robust_rate_mbps(samples: List[Tuple[float, float]]) -> float:
+    """Rate in Mbps from ``(timestamp, byte counter)`` samples, ignoring glitches.
+
+    Median of the slopes between all sample pairs (Theil-Sen). A counter that jumps
+    away and back spoils only the pairs it is part of, where a first-to-last
+    difference would report the whole jump as traffic.
+    """
+    slopes = [
+        (samples[j][1] - samples[i][1]) / (samples[j][0] - samples[i][0])
+        for i in range(len(samples))
+        for j in range(i + 1, len(samples))
+        if samples[j][0] > samples[i][0]
+    ]
+    return max(0.0, median(slopes) * 8 / 1_000_000) if slopes else 0.0
+
+
 def extract_link_info(addon_infos: Dict[str, str]) -> Optional[Dict[str, object]]:
     """Physical line speed (Mbps) from a GetAddonInfos response, if present.
 
@@ -108,16 +129,16 @@ class FritzBoxMonitor:
     """
     Monitors WAN bandwidth of an AVM FRITZ!Box via UPnP IGD ``GetAddonInfos``.
 
-    Uses the 64-bit ``NewX_AVM_DE_TotalBytes{Received,Sent}64`` counters with the
-    same sliding-window averaging as the SNMP monitor: the box only refreshes
-    those counters every few seconds, so two-point differencing would alias.
+    Uses the 64-bit ``NewX_AVM_DE_TotalBytes{Received,Sent}64`` counters over a
+    sliding window: the box only refreshes them every few seconds and they glitch in
+    both directions, so the rate is a robust slope (see robust_rate_mbps).
     Falls back to the box's own ``NewByte{Receive,Send}Rate`` (bytes/s) when the
     64-bit counters are not provided.
     """
 
     def __init__(self, config: SNMPConfig):
         self.config = config
-        # Sliding window of (timestamp, rx_bytes, tx_bytes), see compute_windowed_rate.
+        # Sliding window of (timestamp, rx_bytes, tx_bytes), raw counter values.
         self._samples: Deque[Tuple[float, int, int]] = deque()
 
     @property
@@ -204,15 +225,9 @@ class FritzBoxMonitor:
                 # instead of letting the wrap math produce a huge bogus rate.
                 logger.info("FRITZ!Box counters reset (reboot or reconnect?) - resetting window")
                 self._samples.clear()
-            else:
-                # The box's counters are not strictly monotonic: they regularly
-                # step back by a few MB and catch up on the next refresh. Hold the
-                # previous value through such a dip so the window delta stays exact.
-                rx = max(rx, last_rx)
-                tx = max(tx, last_tx)
 
         self._samples.append((current_time, rx, tx))
-        cutoff = current_time - RATE_WINDOW_SECONDS
+        cutoff = current_time - UPLOAD_WINDOW_SECONDS
         while len(self._samples) > 2 and self._samples[0][0] < cutoff:
             self._samples.popleft()
 
@@ -220,11 +235,16 @@ class FritzBoxMonitor:
             logger.debug("FRITZ!Box baseline established")
             return None
 
-        rate = compute_windowed_rate(list(self._samples), use_64bit=True)
-        if rate is None:
+        span = current_time - self._samples[0][0]
+        if span < MIN_RATE_SPAN_SECONDS:
             logger.debug("FRITZ!Box window span too short for a rate")
             return None
-        download_mbps, upload_mbps = rate
+        samples = list(self._samples)
+        recent = [s for s in samples if s[0] >= current_time - RATE_WINDOW_SECONDS]
+        if len(recent) < 2:
+            recent = samples[-2:]
+        download_mbps = robust_rate_mbps([(t, rx_bytes) for t, rx_bytes, _ in recent])
+        upload_mbps = robust_rate_mbps([(t, tx_bytes) for t, _, tx_bytes in samples])
 
         if download_mbps > MAX_REASONABLE_MBPS or upload_mbps > MAX_REASONABLE_MBPS:
             logger.warning(

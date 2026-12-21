@@ -105,6 +105,10 @@ async def _run(monitor, readings):
     return results
 
 
+def _rates(result):
+    return result["download"], result["upload"]
+
+
 # --- SOAP parsing -----------------------------------------------------------
 
 def test_parse_addon_infos_strips_namespaces():
@@ -159,9 +163,9 @@ async def test_counter_reset_restarts_window_instead_of_spiking():
     results = await _run(FritzBoxMonitor(_config()), readings)
 
     assert results[0] is None
-    assert results[1] == {"download": 10.0, "upload": 2.0}
+    assert _rates(results[1]) == (10.0, 2.0)
     assert results[2] is None  # fresh baseline, no 2**64 wrap spike
-    assert results[3] == {"download": 10.0, "upload": 2.0}
+    assert _rates(results[3]) == (10.0, 2.0)
 
 
 async def test_counter_jitter_does_not_reset_window_or_go_negative():
@@ -179,11 +183,37 @@ async def test_counter_jitter_does_not_reset_window_or_go_negative():
     results = await _run(monitor, readings)
 
     assert results[0] is None
-    assert results[1] == {"download": 10.0, "upload": 2.0}
-    # During the dip the held value keeps the rate non-negative and the window intact.
+    assert _rates(results[1]) == (10.0, 2.0)
+    # The dip never turns into a negative rate and the window stays intact.
     assert results[2] is not None and results[2]["download"] >= 0
-    assert results[3] == {"download": 10.0, "upload": 2.0}
+    assert _rates(results[3]) == (10.0, 2.0)
     assert len(monitor._samples) == 4
+
+
+async def test_sent_counter_glitches_do_not_look_like_traffic():
+    """A 6690's sent counter jumped by up to 140 MB and back; real upload was 2 Mbps."""
+    glitches = {40: 140_000_000, 45: 140_000_000, 70: -24_000_000, 100: 30_000_000}
+    base = 315_000_000_000
+    readings = [
+        (float(t), _infos(base + 1_250_000 * t, base + 250_000 * t + glitches.get(t, 0)))
+        for t in range(0, 125, 5)
+    ]
+    results = await _run(FritzBoxMonitor(_config()), readings)
+
+    settled = [r for (t, _), r in zip(readings, results) if t >= 60]
+    assert all(abs(r["upload"] - 2.0) < 1.0 for r in settled)
+    assert all(abs(r["download"] - 10.0) < 0.1 for r in results[1:])
+
+
+async def test_overshoot_does_not_freeze_the_rate_at_zero():
+    """After one reading that was too high, slow real traffic must still show up."""
+    base = 1_993_000_000_000
+    readings = [
+        (float(t), _infos(base + 375_000 * t + (13_000_000 if t == 10 else 0), base))
+        for t in range(0, 65, 5)
+    ]
+    results = await _run(FritzBoxMonitor(_config()), readings)
+    assert all(2.0 < r["download"] < 4.0 for r in results[5:])  # really 3 Mbps
 
 
 def test_is_counter_reset_separates_reboot_from_jitter():
