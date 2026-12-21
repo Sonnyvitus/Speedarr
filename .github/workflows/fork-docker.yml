@@ -1,0 +1,69 @@
+name: Fork Docker image
+
+# Every push to the fork's main runs the backend tests and a smoke test of the real image
+# (the Dockerfile runs the frontend tests), then publishes ghcr.io/sonnyvitus/speedarr
+# as sha-<commit> and latest.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-docker
+  cancel-in-progress: false
+
+jobs:
+  docker:
+    if: github.repository == 'Sonnyvitus/Speedarr' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image
+        run: |
+          docker build -f backend/Dockerfile \
+            --build-arg SPEEDARR_VERSION=develop \
+            --build-arg SPEEDARR_COMMIT="${GITHUB_SHA::7}" \
+            --build-arg SPEEDARR_BRANCH=main \
+            --label org.opencontainers.image.source=https://github.com/Sonnyvitus/Speedarr \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --tag speedarr:test .
+
+      - name: Backend tests in the image's Python
+        run: |
+          docker run --rm --entrypoint sh -v "$PWD/backend:/src:ro" speedarr:test -c \
+            'cp -r /src /tmp/backend && cd /tmp/backend && pip install -q -r requirements-dev.txt && python -m pytest -q'
+
+      - name: Smoke test
+        run: |
+          docker run -d --name speedarr -p 127.0.0.1:9494:9494 speedarr:test
+          for _ in $(seq 1 30); do
+            BODY=$(curl -fsS http://127.0.0.1:9494/api/status/health) && break
+            sleep 2
+          done
+          echo "health: $BODY"
+          test -n "$BODY"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9494/)" = 200
+
+      - name: Container logs
+        if: always()
+        run: docker logs speedarr || true
+
+      - name: Publish the tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/sonnyvitus/speedarr
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for tag in "sha-$GITHUB_SHA" latest; do
+            docker tag speedarr:test "$image:$tag"
+            docker push "$image:$tag"
+          done
+          docker logout ghcr.io

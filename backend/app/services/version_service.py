@@ -10,7 +10,10 @@ import aiohttp
 from loguru import logger
 
 GITHUB_API_URL = "https://api.github.com/repos/speedarr/Speedarr/releases/latest"
-GITHUB_COMMITS_URL = "https://api.github.com/repos/speedarr/Speedarr/commits/develop"
+# This fork publishes its image from its own main branch, so that is what "develop" builds compare against.
+FORK_REPO = "Sonnyvitus/Speedarr"
+FORK_BRANCH = "main"
+GITHUB_COMMITS_URL = f"https://api.github.com/repos/{FORK_REPO}/commits/{FORK_BRANCH}"
 CACHE_TTL_SECONDS = 3600  # 1 hour
 
 
@@ -112,7 +115,7 @@ class VersionChecker:
             result = {"update_available": update_available}
             if update_available:
                 result["latest_commit"] = latest_short
-                result["release_url"] = f"https://github.com/speedarr/Speedarr/compare/{current_commit}...develop"
+                result["release_url"] = f"https://github.com/{FORK_REPO}/compare/{current_commit}...{FORK_BRANCH}"
 
             return result
 
