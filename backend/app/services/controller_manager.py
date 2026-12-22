@@ -271,6 +271,39 @@ class ControllerManager:
         ])
         return dict(results_list)
 
+    # Limits closer together than this (Mbps) are the same limit after byte rounding.
+    SAME_LIMIT_TOLERANCE = 0.02
+
+    def pending_decisions(
+        self,
+        decisions: Dict[str, Dict[str, Any]],
+        current_stats: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Dict[str, Any]]:
+        """The decisions that change something: a client already on its limits is left alone.
+
+        Judged by what the client itself reports, so a limit changed from outside is still
+        corrected. The first write of a run always happens, and so does every write to a
+        client whose adapter cannot report its limits exactly.
+        """
+        def already_set(client_id: str, decision: Dict[str, Any]) -> bool:
+            stats = current_stats.get(client_id) or {}
+            if (
+                decision.get("action") != "throttle"
+                or client_id not in self._written
+                or not getattr(self.clients.get(client_id), "reports_exact_limits", False)
+                or "error" in stats
+            ):
+                return False
+            for key in ("download_limit", "upload_limit"):
+                wanted, reported = decision.get(key), stats.get(key)
+                if wanted is None:
+                    continue
+                if reported is None or abs(wanted - reported) > self.SAME_LIMIT_TOLERANCE:
+                    return False
+            return True
+
+        return {c: d for c, d in decisions.items() if not already_set(c, d)}
+
     async def apply_decisions(
         self,
         decisions: Dict[str, Dict[str, Any]],

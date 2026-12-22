@@ -26,11 +26,14 @@ SERVICE_TYPE = "urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1"
 DEFAULT_PORT = 49000
 REQUEST_TIMEOUT_SECONDS = 3.0
 
-# The sent counter glitches far more than the received one (jumps of up to 140 MB in
-# both directions seen on a 6690), so upload needs a longer window to be trustworthy.
-UPLOAD_WINDOW_SECONDS = 90.0
-# Upload readings from a shorter history than this are shown but not used for limits.
-UPLOAD_SETTLED_SECONDS = 60.0
+# Both counters glitch (jumps of up to 140 MB in both directions seen on a 6690; the
+# received one reported 1.7 Gbps on a 1.15 Gbps line for 25 s), so limits are based on
+# a longer window than the download figure on display.
+LIMIT_WINDOW_SECONDS = 90.0
+# Readings from a shorter history than this are shown but not used for limits.
+SETTLED_SECONDS = 60.0
+# A rate this far above the synced line speed is a glitch, not traffic.
+LINE_TOLERANCE = 1.05
 
 # Same ceiling the SNMP monitor uses to reject nonsense readings.
 MAX_REASONABLE_MBPS = 10000  # 10 Gbps
@@ -190,8 +193,10 @@ class FritzBoxMonitor:
 
         Returns:
             Dict with 'download' and 'upload' in Mbps, or None if unavailable
-            (disabled, first sample, or query failed). 'upload_window' is the averaging
-            window behind the upload value in seconds, None while it is not yet reliable.
+            (disabled, first sample, or query failed). 'download_steady' is the download
+            over the longer window meant for limits. 'download_window' and 'upload_window'
+            are the averaging windows behind 'download_steady' and 'upload' in seconds,
+            None while the value is not reliable.
         """
         if not self.config.enabled or not self.config.host:
             return None
@@ -233,7 +238,7 @@ class FritzBoxMonitor:
                 self._samples.clear()
 
         self._samples.append((current_time, rx, tx))
-        cutoff = current_time - UPLOAD_WINDOW_SECONDS
+        cutoff = current_time - LIMIT_WINDOW_SECONDS
         while len(self._samples) > 2 and self._samples[0][0] < cutoff:
             self._samples.popleft()
 
@@ -250,6 +255,7 @@ class FritzBoxMonitor:
         if len(recent) < 2:
             recent = samples[-2:]
         download_mbps = robust_rate_mbps([(t, rx_bytes) for t, rx_bytes, _ in recent])
+        download_steady = robust_rate_mbps([(t, rx_bytes) for t, rx_bytes, _ in samples])
         upload_mbps = robust_rate_mbps([(t, tx_bytes) for t, _, tx_bytes in samples])
 
         if download_mbps > MAX_REASONABLE_MBPS or upload_mbps > MAX_REASONABLE_MBPS:
@@ -262,11 +268,20 @@ class FritzBoxMonitor:
             self._samples.append(latest)
             return None
 
+        # The line cannot carry more than it has synced at: show at most that much, and
+        # do not base limits on such a reading.
+        link = extract_link_info(infos)
+        line_down = link["downstream_mbps"] * LINE_TOLERANCE if link else float("inf")
+        line_up = link["upstream_mbps"] * LINE_TOLERANCE if link else float("inf")
+        settled = span >= SETTLED_SECONDS
+
         logger.debug(f"FRITZ!Box: {download_mbps:.2f} Mbps down, {upload_mbps:.2f} Mbps up")
         return {
-            "download": round(download_mbps, 2),
-            "upload": round(upload_mbps, 2),
-            "upload_window": UPLOAD_WINDOW_SECONDS if span >= UPLOAD_SETTLED_SECONDS else None,
+            "download": round(min(download_mbps, line_down), 2),
+            "upload": round(min(upload_mbps, line_up), 2),
+            "download_steady": round(download_steady, 2),
+            "download_window": LIMIT_WINDOW_SECONDS if settled and download_steady <= line_down else None,
+            "upload_window": LIMIT_WINDOW_SECONDS if settled and upload_mbps <= line_up else None,
         }
 
     async def test_connection(self) -> bool:

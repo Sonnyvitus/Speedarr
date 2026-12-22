@@ -181,3 +181,31 @@ async def test_checkpoint_wal_reports_minus_one_on_a_non_wal_database(tmp_path):
         assert await checkpoint_wal(eng) == (0, -1, -1)
     finally:
         await eng.dispose()
+
+
+async def test_hold_wal_open_keeps_the_log_and_allows_checkpoints(tmp_path):
+    from app.database import checkpoint_wal, hold_wal_open, release_wal
+
+    eng = file_engine(tmp_path)
+    wal = tmp_path / "t.db-wal"
+    insert = text("INSERT INTO users (username, password_hash) VALUES (:n, 'b')")
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        assert not wal.exists()  # without it, every operation ends in a full checkpoint
+
+        await hold_wal_open(eng)
+        async with eng.begin() as conn:
+            await conn.execute(insert, {"n": "a"})
+        assert wal.stat().st_size > 0
+        assert await checkpoint_wal(eng) == (0, 0, 0)
+
+        async with eng.begin() as conn:
+            await conn.execute(insert, {"n": "c"})
+        await release_wal()
+        assert not wal.exists()
+        async with eng.connect() as conn:
+            assert (await conn.execute(text("SELECT count(*) FROM users"))).scalar() == 2
+    finally:
+        await release_wal()
+        await eng.dispose()

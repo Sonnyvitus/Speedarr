@@ -314,3 +314,29 @@ async def test_settings_test_connection_explains_upnp_setting_on_failure():
 
     assert resp.success is False
     assert "Transmit status information over UPnP" in resp.message
+
+
+LINK = {
+    "NewX_AVM_DE_Layer1DownstreamMaxBitRate64": "1150000000",
+    "NewX_AVM_DE_Layer1UpstreamMaxBitRate64": "86250000",
+}
+
+
+async def test_received_counter_jump_does_not_reach_the_limits():
+    """Seen live: 1.7 Gbps reported on a 1.15 Gbps line while about 50 Mbps were flowing."""
+    base = 4_413_000_000_000
+    readings = [
+        (float(t), _infos(base + 6_250_000 * t + (t - 100) * 200_000_000 * (100 < t <= 120), base, **LINK))
+        for t in range(0, 185, 5)
+    ]
+    results = await _run(FritzBoxMonitor(_config()), readings)
+    assert max(r["download"] for r in results[1:]) > 1000  # the display does see it, capped
+    assert all(r["download"] <= 1150 * 1.05 for r in results[1:])
+    usable = [r["download_steady"] for r in results[1:] if r["download_window"]]
+    assert usable and all(abs(rate - 50.0) < 15.0 for rate in usable)
+
+
+async def test_rate_above_the_line_speed_is_not_used_for_limits():
+    readings = [(float(t), _infos(250_000_000 * t, 25_000_000 * t, **LINK)) for t in range(0, 95, 5)]
+    last = (await _run(FritzBoxMonitor(_config()), readings))[-1]
+    assert last["download_window"] is None and last["upload_window"] is None

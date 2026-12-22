@@ -57,7 +57,7 @@ def validate_secrets():
             logger.error("Cannot create /data directory - auto-generated secrets will be lost on restart!")
     elif not os.access(data_dir, os.W_OK):
         logger.error("/data directory is not writable - auto-generated secrets will be lost on restart!")
-from app.database import init_db, close_db, AsyncSessionLocal
+from app.database import init_db, close_db, hold_wal_open, AsyncSessionLocal
 from app.utils.logger import setup_logger, set_log_level
 from app.services import DecisionEngine, ControllerManager, PollingMonitor, NotificationService, RetentionService
 from app.services.config_manager import ConfigManager
@@ -192,6 +192,7 @@ async def lifespan(app: FastAPI):
 
     # Initialize database
     await init_db()
+    await hold_wal_open()
     logger.info("Database initialized")
 
     # Initialize config manager

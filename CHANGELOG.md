@@ -2,6 +2,25 @@
 
 Changes in this fork, on top of the upstream `develop` branch of [speedarr/speedarr](https://github.com/speedarr/speedarr).
 
+## 2026-12-22
+
+> Speedarr now leaves your downloads alone unless someone is really watching from outside your home.
+
+### ✨ Added
+
+- **Only for remote streams:** traffic from other devices lowers the limits only while a stream uses your internet line, or shortly after it ends. Otherwise your clients keep their full speed.
+
+### 🔧 Improved
+
+- **Calmer limits:** small changes in other devices' traffic no longer move the limits every few seconds.
+- **Fewer changes in qBittorrent:** a limit that is already set is not sent again.
+- **Easier on the SSD:** the database no longer cleans up after every single access, and the log is much shorter.
+
+### 🐛 Fixed
+
+- **Sudden drop to 1 Mbps:** wrong FRITZ!Box readings, sometimes higher than the line can carry, no longer throttle your downloads.
+- **Plex Relay streams:** they now count as remote even though they arrive from a local address.
+
 ## 2026-12-21.2
 
 > Uploads from other devices now make room too, so remote streams stay smooth while someone else is uploading.

@@ -208,6 +208,8 @@ def test_minimal_error_dict_shapes_do_not_crash_any_path():
 
 # --- SNMP ----------------------------------------------------------------------
 
+REMOTE = {"is_lan": False, "stream_bitrate_mbps": 1e-6}   # the WAN reading only counts with one
+
 def test_snmp_credits_the_hold_out_as_managed_traffic(monkeypatch):
     now = [1000.0]
     monkeypatch.setattr("app.services.decision_engine.clock.monotonic", lambda: now[0])
@@ -216,7 +218,7 @@ def test_snmp_credits_the_hold_out_as_managed_traffic(monkeypatch):
     now[0] += 60                                         # past the WAN averaging window
     snmp = {"download": 870.0, "upload": 0.0}            # qb 500 + sab 270 (unseen) + other devices 100
     poll = stats({QB: 500.0, SAB: 0.0}, errors=(SAB,))
-    d = e.calculate_throttle(active_streams=[], download_stats=poll, snmp_data=snmp)
+    d = e.calculate_throttle(active_streams=[REMOTE], download_stats=poll, snmp_data=snmp)
     assert dl(d, SAB) == pytest.approx(270.0, abs=0.01)
     assert dl(d, QB) == pytest.approx(530.0, abs=0.01)   # 900 − 100 other − 270 held; not 260
 
@@ -224,7 +226,7 @@ def test_snmp_credits_the_hold_out_as_managed_traffic(monkeypatch):
 def test_snmp_without_errored_clients_is_unchanged():
     e = engine(percents={QB: 70, SAB: 30})
     snmp = {"download": 900.0, "upload": 0.0}            # qb 600 + sab 200 + other devices 100
-    d = e.calculate_throttle(active_streams=[], download_stats=BOTH_BUSY, snmp_data=snmp)
+    d = e.calculate_throttle(active_streams=[REMOTE], download_stats=BOTH_BUSY, snmp_data=snmp)
     both(d, 560.0, 240.0)                                # 800 split 70/30
 
 

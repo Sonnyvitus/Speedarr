@@ -283,7 +283,9 @@ class PlexClient(BaseMediaServer):
             ip_match = classify_lan(ip_address, self.lan_networks)  # keeps loopback/link-local LAN
         else:
             ip_match = is_private_ip(ip_address)
-        is_lan = plex_says_local or location_says_lan or ip_match
+        # A Plex Relay stream arrives from a local address but leaves over the internet line.
+        relayed = str(self._get_nested(session, "Player", "relayed", default="")).lower() in ("1", "true")
+        is_lan = not relayed and (plex_says_local or location_says_lan or ip_match)
 
         # Debug logging for LAN detection
         user_name = self._get_nested(session, "User", "title", default="Unknown")

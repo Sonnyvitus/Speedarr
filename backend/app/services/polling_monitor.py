@@ -954,7 +954,7 @@ class PollingMonitor:
                     logger.debug(f"Querying SNMP bandwidth for interface {self.config.snmp.interface}")
                     snmp_data = await self.snmp_monitor.get_bandwidth()
                     if snmp_data:
-                        logger.info(
+                        logger.debug(
                             f"SNMP: {snmp_data['download']:.2f} Mbps down, {snmp_data['upload']:.2f} Mbps up"
                         )
                         self._last_snmp_data = snmp_data  # Store for status API
@@ -1017,10 +1017,11 @@ class PollingMonitor:
             else:
                 decisions = {}
 
-            # Apply decisions if any
-            if decisions:
+            # Apply only what differs from the limits the clients are already on
+            pending = self.controller_manager.pending_decisions(decisions, download_stats)
+            if pending:
                 await self.controller_manager.apply_decisions(
-                    decisions,
+                    pending,
                     abort_if=lambda: not self.is_throttling_enabled(),
                 )
 

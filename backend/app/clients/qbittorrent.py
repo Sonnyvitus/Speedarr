@@ -152,6 +152,10 @@ class QBittorrentClient:
             logger.error(f"Failed to set speed limits: {e}")
             raise
 
+    # get_stats reports the global limits exactly as last set, so an unchanged limit need
+    # not be sent again (qBittorrent saves its whole settings file on every change).
+    reports_exact_limits = True
+
     @property
     def restores_saved_cap(self) -> bool:
         """qBittorrent's limit in force is its saved setting; the baseline comes from Speedarr."""

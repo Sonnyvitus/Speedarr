@@ -11,6 +11,8 @@ This application uses SQLite with the following configuration for optimal perfor
 
 2. NullPool:
    - Creates new connection for each operation (required for async SQLite)
+   - One idle connection stays open (hold_wal_open): SQLite checkpoints and deletes the
+     log whenever the last connection closes, which would be after every single operation
    - SQLite handles concurrent access via file-level locking
 
 3. Busy Timeout (5 seconds):
@@ -30,7 +32,7 @@ If you experience "database is locked" errors under load:
 """
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.pool import NullPool
 from sqlalchemy import event, text
@@ -232,8 +234,42 @@ async def checkpoint_wal(target: Optional[AsyncEngine] = None) -> Optional[tuple
         return None
 
 
+_wal_keeper: Optional[AsyncConnection] = None
+
+
+async def hold_wal_open(target: Optional[AsyncEngine] = None) -> None:
+    """Keep one idle connection open so the WAL survives between operations.
+
+    It has to read once to attach to the log, and must not keep a transaction open, or
+    checkpoints could not truncate the log. Failing only costs disk writes.
+    """
+    global _wal_keeper
+    from loguru import logger
+
+    await release_wal()
+    conn = None
+    try:
+        conn = await (target or engine).connect()
+        await conn.execute(text("SELECT count(*) FROM sqlite_master"))
+        await conn.rollback()
+        _wal_keeper = conn
+    except Exception as e:
+        logger.warning(f"Could not keep the database log open: {e}")
+        if conn is not None:
+            await conn.close()
+
+
+async def release_wal() -> None:
+    """Close the connection opened by hold_wal_open."""
+    global _wal_keeper
+    conn, _wal_keeper = _wal_keeper, None
+    if conn is not None:
+        await conn.close()
+
+
 async def close_db():
     """Close database connections."""
+    await release_wal()
     # Run final checkpoint before closing
     await checkpoint_wal()
     await engine.dispose()

@@ -154,3 +154,10 @@ def test_two_chromecast_sessions_get_distinct_session_ids():
     assert a["session_id"] != b["session_id"]
     assert a["session_id"] == "plex:1"
     assert b["session_id"] == "plex:2"
+
+
+def test_relayed_stream_counts_as_remote_despite_its_local_address():
+    session = _session("127.0.0.1", location="wan")
+    assert _client()._normalize_stream(session, actual_bandwidth_mbps=0.0)["is_lan"] is True
+    session["Player"]["relayed"] = "1"
+    assert _client()._normalize_stream(session, actual_bandwidth_mbps=0.0)["is_lan"] is False
