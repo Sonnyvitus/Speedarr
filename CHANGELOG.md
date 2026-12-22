@@ -14,6 +14,7 @@ Changes in this fork, on top of the upstream `develop` branch of [speedarr/speed
 
 - **Calmer limits:** small changes in other devices' traffic no longer move the limits every few seconds.
 - **Fewer changes in qBittorrent:** a limit that is already set is not sent again.
+- **Chart data collected in memory:** measurements are written to disk together every 5 minutes instead of one by one every 5 seconds. Charts stay up to date.
 - **Easier on the SSD:** the database no longer cleans up after every single access, and the log is much shorter.
 
 ### 🐛 Fixed

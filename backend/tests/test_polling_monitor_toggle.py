@@ -132,6 +132,9 @@ def _cycle_monitor(db_store):
     pm._temporary_limits = None
     pm._temporary_limits_lock = asyncio.Lock()
     pm._restoration_scheduled_at = None
+    pm._metric_buffer = []
+    pm._metric_buffer_since = 0.0
+    pm._metric_lock = asyncio.Lock()
     return pm
 
 
@@ -143,6 +146,7 @@ async def test_cycle_skips_engine_but_records_metric_while_disabled():
     await pm._download_poll_cycle()
     assert pm.decision_engine.calls == 0
     assert pm.controller_manager.applied == []
+    await pm.flush_metrics()
     metrics = [o for o in store if isinstance(o, BandwidthMetric)]
     assert len(metrics) == 1
     assert metrics[0].is_throttled is False

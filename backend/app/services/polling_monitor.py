@@ -3,6 +3,7 @@ Polling monitor service for stream detection and client monitoring.
 """
 import asyncio
 import json
+import time
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from datetime import datetime, timedelta, timezone
 from loguru import logger
@@ -181,6 +182,11 @@ class PollingMonitor:
         self._throttling_disabled_by: Optional[str] = None
         self._throttling_state_lock = asyncio.Lock()
 
+        # Bandwidth metrics not yet in the database (see flush_metrics)
+        self._metric_buffer: List[Dict[str, Any]] = []
+        self._metric_buffer_since: float = 0.0
+        self._metric_lock = asyncio.Lock()
+
     async def start(self):
         """Start the polling monitor with separate download and Plex cycles."""
         await self.load_throttling_state_from_db()
@@ -212,6 +218,7 @@ class PollingMonitor:
                 await self._plex_task
             except asyncio.CancelledError:
                 pass
+        await self.flush_metrics()
         # Cancel all reservation tasks (use lock for thread-safe access)
         async with self._reservations_lock:
             for reservation in self._reservations:
@@ -899,6 +906,41 @@ class PollingMonitor:
         except Exception as e:
             logger.error(f"Error handling stopped stream {stream.get('session_id')}: {e}")
 
+    # One small row per poll costs several database pages each time, so rows are collected
+    # in memory and written together. Whoever reads the metrics flushes first. Plain values,
+    # not ORM objects: those cannot simply be added again after a write that failed halfway.
+    METRIC_FLUSH_SECONDS = 300.0
+    METRIC_BUFFER_MAX = 1000  # rows kept while the database cannot be written
+
+    async def _buffer_metric(self, metric: Dict[str, Any]) -> None:
+        now = time.monotonic()
+        if not self._metric_buffer:
+            self._metric_buffer_since = now
+        self._metric_buffer.append(metric)
+        if now - self._metric_buffer_since >= self.METRIC_FLUSH_SECONDS:
+            await self.flush_metrics()
+
+    async def flush_metrics(self) -> None:
+        """Write the collected bandwidth metrics; on failure they stay for the next try."""
+        if not self._get_db_session:
+            return
+        async with self._metric_lock:
+            rows, self._metric_buffer = self._metric_buffer, []
+            if not rows:
+                return
+            try:
+                async with self._get_db_session() as db:
+                    for row in rows:
+                        db.add(BandwidthMetric(**row))
+                    await db.commit()
+                logger.debug(f"Saved {len(rows)} bandwidth metric(s)")
+            except BaseException as e:
+                self._metric_buffer = (rows + self._metric_buffer)[-self.METRIC_BUFFER_MAX:]
+                self._metric_buffer_since = time.monotonic()
+                if not isinstance(e, Exception):
+                    raise  # cancelled: stop() flushes again
+                logger.error(f"Error saving bandwidth metrics to database: {e}")
+
     async def _download_poll_loop(self):
         """Download client monitoring loop."""
         while self._running:
@@ -1086,79 +1128,71 @@ class PollingMonitor:
             # Record bandwidth metrics to database
             if self._get_db_session:
                 try:
-                    async with self._get_db_session() as db:
-                        # Calculate total stream bandwidth (use bitrate - media file's encoded rate)
-                        total_stream_bandwidth = sum(
-                            s.get("stream_bitrate_mbps", 0) for s in self._cached_streams
-                        )
+                    # Calculate total stream bandwidth (use bitrate - media file's encoded rate)
+                    total_stream_bandwidth = sum(
+                        s.get("stream_bitrate_mbps", 0) for s in self._cached_streams
+                    )
 
-                        # Calculate actual Plex bandwidth (network throughput from /statistics/bandwidth)
-                        total_stream_actual_bandwidth = sum(
-                            s.get("stream_bandwidth_mbps", 0) for s in self._cached_streams
-                        )
+                    # Calculate actual Plex bandwidth (network throughput from /statistics/bandwidth)
+                    total_stream_actual_bandwidth = sum(
+                        s.get("stream_bandwidth_mbps", 0) for s in self._cached_streams
+                    )
 
-                        # Split streams by WAN/LAN
-                        wan_streams = [s for s in self._cached_streams if not s.get("is_lan", False)]
-                        lan_streams = [s for s in self._cached_streams if s.get("is_lan", False)]
+                    # Split streams by WAN/LAN
+                    wan_streams = [s for s in self._cached_streams if not s.get("is_lan", False)]
+                    lan_streams = [s for s in self._cached_streams if s.get("is_lan", False)]
 
-                        # Per-client-id breakdown (keeps every client, including
-                        # multiple of the same type) for the chart.
-                        per_client = build_per_client_metrics(download_stats)
+                    # Per-client-id breakdown (keeps every client, including
+                    # multiple of the same type) for the chart.
+                    per_client = build_per_client_metrics(download_stats)
 
-                        # Create bandwidth metric record
-                        metric = BandwidthMetric(
-                            timestamp=datetime.now(timezone.utc),
-                            # Download metrics
-                            total_download_limit=self.config.bandwidth.download.total_limit,
-                            qbittorrent_download_speed=sum_stat_by_type(download_stats, "qbittorrent", "download_speed"),
-                            qbittorrent_download_limit=sum_stat_by_type(download_stats, "qbittorrent", "download_limit"),
-                            sabnzbd_download_speed=sum_stat_by_type(download_stats, "sabnzbd", "download_speed"),
-                            sabnzbd_download_limit=sum_stat_by_type(download_stats, "sabnzbd", "download_limit"),
-                            nzbget_download_speed=sum_stat_by_type(download_stats, "nzbget", "download_speed"),
-                            nzbget_download_limit=sum_stat_by_type(download_stats, "nzbget", "download_limit"),
-                            transmission_download_speed=sum_stat_by_type(download_stats, "transmission", "download_speed"),
-                            transmission_download_limit=sum_stat_by_type(download_stats, "transmission", "download_limit"),
-                            deluge_download_speed=sum_stat_by_type(download_stats, "deluge", "download_speed"),
-                            deluge_download_limit=sum_stat_by_type(download_stats, "deluge", "download_limit"),
-                            # Upload metrics
-                            total_upload_limit=self.config.bandwidth.upload.total_limit,
-                            qbittorrent_upload_speed=sum_stat_by_type(download_stats, "qbittorrent", "upload_speed"),
-                            qbittorrent_upload_limit=sum_stat_by_type(download_stats, "qbittorrent", "upload_limit"),
-                            sabnzbd_upload_speed=sum_stat_by_type(download_stats, "sabnzbd", "upload_speed"),
-                            sabnzbd_upload_limit=sum_stat_by_type(download_stats, "sabnzbd", "upload_limit"),
-                            transmission_upload_speed=sum_stat_by_type(download_stats, "transmission", "upload_speed"),
-                            transmission_upload_limit=sum_stat_by_type(download_stats, "transmission", "upload_limit"),
-                            deluge_upload_speed=sum_stat_by_type(download_stats, "deluge", "upload_speed"),
-                            deluge_upload_limit=sum_stat_by_type(download_stats, "deluge", "upload_limit"),
-                            # SNMP metrics (if available)
-                            snmp_download_speed=snmp_data.get("download") if snmp_data else None,
-                            snmp_upload_speed=snmp_data.get("upload") if snmp_data else None,
-                            # Stream metrics
-                            active_streams_count=len(self._cached_streams),
-                            total_stream_bandwidth=total_stream_bandwidth,
-                            total_stream_actual_bandwidth=total_stream_actual_bandwidth,
-                            # WAN/LAN stream split
-                            wan_streams_count=len(wan_streams),
-                            wan_stream_bandwidth=sum(s.get("stream_bitrate_mbps", 0) for s in wan_streams),
-                            lan_streams_count=len(lan_streams),
-                            lan_stream_bandwidth=sum(s.get("stream_bitrate_mbps", 0) for s in lan_streams),
-                            # State
-                            is_throttled=bool(decisions),
-                            # Per-server breakdown
-                            per_server=json.dumps(aggregate_per_server_bandwidth(self._cached_streams)),
-                            # Per-client-id breakdown
-                            per_client=json.dumps(per_client),
-                        )
-                        db.add(metric)
-                        await db.commit()
-
-                        # Log what was saved including SNMP
-                        snmp_info = ""
-                        if snmp_data:
-                            snmp_info = f", SNMP: {snmp_data.get('download'):.2f}/{snmp_data.get('upload'):.2f} Mbps"
-                        logger.debug(f"Saved bandwidth metric: {len(self._cached_streams)} streams, throttled={bool(decisions)}{snmp_info}")
+                    # Create bandwidth metric record
+                    metric = dict(
+                        timestamp=datetime.now(timezone.utc),
+                        # Download metrics
+                        total_download_limit=self.config.bandwidth.download.total_limit,
+                        qbittorrent_download_speed=sum_stat_by_type(download_stats, "qbittorrent", "download_speed"),
+                        qbittorrent_download_limit=sum_stat_by_type(download_stats, "qbittorrent", "download_limit"),
+                        sabnzbd_download_speed=sum_stat_by_type(download_stats, "sabnzbd", "download_speed"),
+                        sabnzbd_download_limit=sum_stat_by_type(download_stats, "sabnzbd", "download_limit"),
+                        nzbget_download_speed=sum_stat_by_type(download_stats, "nzbget", "download_speed"),
+                        nzbget_download_limit=sum_stat_by_type(download_stats, "nzbget", "download_limit"),
+                        transmission_download_speed=sum_stat_by_type(download_stats, "transmission", "download_speed"),
+                        transmission_download_limit=sum_stat_by_type(download_stats, "transmission", "download_limit"),
+                        deluge_download_speed=sum_stat_by_type(download_stats, "deluge", "download_speed"),
+                        deluge_download_limit=sum_stat_by_type(download_stats, "deluge", "download_limit"),
+                        # Upload metrics
+                        total_upload_limit=self.config.bandwidth.upload.total_limit,
+                        qbittorrent_upload_speed=sum_stat_by_type(download_stats, "qbittorrent", "upload_speed"),
+                        qbittorrent_upload_limit=sum_stat_by_type(download_stats, "qbittorrent", "upload_limit"),
+                        sabnzbd_upload_speed=sum_stat_by_type(download_stats, "sabnzbd", "upload_speed"),
+                        sabnzbd_upload_limit=sum_stat_by_type(download_stats, "sabnzbd", "upload_limit"),
+                        transmission_upload_speed=sum_stat_by_type(download_stats, "transmission", "upload_speed"),
+                        transmission_upload_limit=sum_stat_by_type(download_stats, "transmission", "upload_limit"),
+                        deluge_upload_speed=sum_stat_by_type(download_stats, "deluge", "upload_speed"),
+                        deluge_upload_limit=sum_stat_by_type(download_stats, "deluge", "upload_limit"),
+                        # SNMP metrics (if available)
+                        snmp_download_speed=snmp_data.get("download") if snmp_data else None,
+                        snmp_upload_speed=snmp_data.get("upload") if snmp_data else None,
+                        # Stream metrics
+                        active_streams_count=len(self._cached_streams),
+                        total_stream_bandwidth=total_stream_bandwidth,
+                        total_stream_actual_bandwidth=total_stream_actual_bandwidth,
+                        # WAN/LAN stream split
+                        wan_streams_count=len(wan_streams),
+                        wan_stream_bandwidth=sum(s.get("stream_bitrate_mbps", 0) for s in wan_streams),
+                        lan_streams_count=len(lan_streams),
+                        lan_stream_bandwidth=sum(s.get("stream_bitrate_mbps", 0) for s in lan_streams),
+                        # State
+                        is_throttled=bool(decisions),
+                        # Per-server breakdown
+                        per_server=json.dumps(aggregate_per_server_bandwidth(self._cached_streams)),
+                        # Per-client-id breakdown
+                        per_client=json.dumps(per_client),
+                    )
+                    await self._buffer_metric(metric)
                 except Exception as e:
-                    logger.error(f"Error saving bandwidth metric to database: {e}")
+                    logger.error(f"Error recording bandwidth metric: {e}")
 
         except Exception as e:
             logger.error(f"Error in download poll cycle: {e}")

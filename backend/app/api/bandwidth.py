@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, date, timezone
 from loguru import logger
 
 from app.api.auth import require_admin
+from app.api.metrics import flush_pending_metrics
 from app.models import User, BandwidthMetric, BandwidthMetricHourly, BandwidthMetricDaily
 from app.database import get_db, AsyncSessionLocal
 from app.services import temporary_limits_state
@@ -239,7 +240,7 @@ class TemporaryLimitResponse(BaseModel):
     set_by: Optional[str] = None
 
 
-@router.get("/history")
+@router.get("/history", dependencies=[Depends(flush_pending_metrics)])
 async def get_bandwidth_history(
     hours: float = Query(24, ge=0.5, le=168, description="Number of hours to retrieve (min 0.5 for 30 minutes)"),
     granularity: str = Query("5min", description="Data granularity: 5min, hourly, daily"),
@@ -402,7 +403,7 @@ async def get_bandwidth_summary(
         raise_error(ErrorCode.INTERNAL_ERROR, "Failed to get bandwidth summary", log=False)
 
 
-@router.get("/chart-data")
+@router.get("/chart-data", dependencies=[Depends(flush_pending_metrics)])
 async def get_bandwidth_chart_data(
     hours: float = Query(24, ge=0.5, le=168, description="Number of hours to retrieve (min 0.5 for 30 minutes)"),
     interval_minutes: float = Query(

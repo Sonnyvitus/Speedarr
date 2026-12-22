@@ -8,6 +8,7 @@ from typing import List, Optional
 from datetime import datetime, timedelta, timezone
 from loguru import logger
 
+from app.api.metrics import flush_pending_metrics
 from app.models import StreamHistory, BandwidthMetric
 from app.database import get_db
 from app.utils.formatting import format_display_title
@@ -177,7 +178,7 @@ async def get_stream_details(
         log_and_raise_500(e, "get stream details")
 
 
-@router.get("/summary")
+@router.get("/summary", dependencies=[Depends(flush_pending_metrics)])
 async def get_stream_summary(
     days: int = Query(7, ge=1, le=90, description="Number of days for summary"),
     db: AsyncSession = Depends(get_db),

@@ -25,6 +25,8 @@ async def maker():
 
 def _monitor(get_db_session):
     pm = PollingMonitor.__new__(PollingMonitor)   # bypass __init__/network
+    pm._metric_buffer = []
+    pm._metric_lock = asyncio.Lock()
     pm.config = make_config()
     pm.notification_service = None
     pm._get_db_session = get_db_session
